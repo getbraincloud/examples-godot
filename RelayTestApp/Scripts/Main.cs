@@ -673,12 +673,8 @@ public partial class Main : Node
 		}
 
 		Dictionary<string, object> connectData = (Dictionary<string, object>)_server["connectData"];
-<<<<<<< HEAD
-		Dictionary<string, object> ports = connectData.TryGetValue("ports", out var portsObj) && portsObj is Dictionary<string, object> p
-=======
 		// A WSS-only server may omit address/ports
 		Dictionary<string, object> ports = connectData.TryGetValue("ports", out var rawPorts) && rawPorts is Dictionary<string, object> p
->>>>>>> develop
 			? p
 			: new Dictionary<string, object>();
 
@@ -686,9 +682,9 @@ public partial class Main : Node
 
 		// Hosted room servers give a path-routed wss URL (TLS terminated in front); else dial the raw port.
 		if (connectData.TryGetValue("secureUrls", out var urlsObj) && urlsObj is Dictionary<string, object> secureUrls
-			&& secureUrls.TryGetValue(RoomServerPortKey, out var secureUrl) && secureUrl is string url && url != "")
+			&& secureUrls.TryGetValue(RoomServerPortKey, out var roomUrlObj) && roomUrlObj is string roomUrl && roomUrl != "")
 		{
-			ConnectToRoomServer(url);
+			ConnectToRoomServer(roomUrl);
 			return;
 		}
 		if (ports.ContainsKey(RoomServerPortKey))

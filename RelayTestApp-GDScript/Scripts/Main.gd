@@ -626,6 +626,7 @@ func _on_room_server_connected(data: Dictionary) -> void:
 	AppState.my_net_id = _room_net_id(AppState.user_cx_id)
 	_room_announced.clear()
 	_room_in_match = true
+	_in_match = true  # room system messages go through _on_relay_system too
 	_show_screen(_GAME_SCENE)
 
 func _on_room_server_message(msg: Dictionary) -> void:
@@ -782,14 +783,11 @@ func _recover_if_lobby_gone(result: Dictionary) -> bool:
 	return true
 
 func _teardown_relay() -> void:
-<<<<<<< HEAD
+	_in_match = false
 	if AppState.room_server != null:
 		_close_room_server()
 		return
-=======
 	# The system callback stays registered for DIRECT_STATUS
-	_in_match = false
->>>>>>> develop
 	AppState.bc.relay_service.deregister_relay_callback()
 	AppState.bc.relay_service.relay_disconnect()
 
