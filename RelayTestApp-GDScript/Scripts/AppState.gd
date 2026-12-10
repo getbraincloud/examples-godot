@@ -39,6 +39,10 @@ var worldwide_rank: int = -1
 var server_info: Dictionary = {}
 var my_net_id: int = -1
 
+# Set while the match runs on the custom room server instead of brainCloud Relay.
+var room_server: RoomServerConnection = null
+var room_round: int = 0
+
 var lobby_owner_cx_id: String = ""
 var ping_data: Dictionary = {}       # region → ms, measured before lobby join
 var game_start_time_ms: int = 0      # Unix epoch ms when match started (set by host, synced to non-hosts)

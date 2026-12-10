@@ -20,6 +20,7 @@ config/features=PackedStringArray("4.7", "C#", "Forward Plus")
 boot_splash/stretch_mode=0
 boot_splash/image="res://Art/logobc-app-icon-rounded_crop.png"
 config/icon="res://Art/logobc-app-icon-rounded_crop.png"
+run/main_scene.roomserver="res://Server/RoomServer.tscn"
 
 [autoload]
 

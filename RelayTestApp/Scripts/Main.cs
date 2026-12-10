@@ -80,6 +80,13 @@ public partial class Main : Node
 	// Relay transport protocol selected on the lobby select screen (WEBSOCKET / TCP / UDP)
 	private RelayConnectionType _relayConnectionType = RelayConnectionType.WEBSOCKET;
 
+	// Lobby types hosted on our custom room server (Server/RoomServer.cs) expose this port in
+	// ROOM_READY instead of the relay's ws/tcp/udp ports. The server then owns the match clock,
+	// the JIP canvas sync and match_result, so the host-only duties below are skipped.
+	private const string RoomServerPortKey = "9000/tcp";
+	private RoomServerConnection _roomServer = null;
+	private bool UsingRoomServer => _roomServer != null;
+
 	// When true, ping regions before matchmaking so brainCloud places us in the
 	// lowest-latency region (FindOrCreateLobbyWithPingData). Toggled on the lobby select screen.
 	private bool _usePingData = false;
@@ -124,8 +131,9 @@ public partial class Main : Node
 	private MatchPhase _matchPhase = MatchPhase.Running;
 	private int _roundNumber = 0;
 	private long _matchStartTimeMs = 0;
-	private const long MatchDurationMs = 90000;
-	private const long ResultGraceMs = 3000;
+	// Shared with Server/RoomServer.cs, which runs the clock for custom room server lobbies.
+	public const long MatchDurationMs = 90000;
+	public const long ResultGraceMs = 3000;
 	private long _resultsSentAtMs = 0;
 
 	// LeaderboardPeriodDelta / LeaderboardDelta / MatchResultEntry / MatchResultData are
@@ -211,6 +219,14 @@ public partial class Main : Node
 
 	public override void _Ready()
 	{
+		// Room server export: project.godot points main_scene there already; this covers a
+		// run that still lands here (e.g. an override not applied).
+		if (OS.HasFeature("roomserver"))
+		{
+			GetTree().CallDeferred(SceneTree.MethodName.ChangeSceneToFile, "res://Server/RoomServer.tscn");
+			return;
+		}
+
 		_sceneContainer = GetNode<MarginContainer>("ScreenContainer");
 
 		StartApp();
@@ -218,8 +234,11 @@ public partial class Main : Node
 
 	public override void _Process(double delta)
 	{
+		if (_brainCloudWrapper == null) return;
+
 		// Make sure you invoke this method in Update, or else you won't get any callbacks
 		_brainCloudWrapper.RunCallbacks();
+		_roomServer?.Poll();
 
 		// Broadcast our live relay RTT to all players every 2 seconds while in a match.
 		if (_playing)
@@ -253,8 +272,9 @@ public partial class Main : Node
 
 	public override void _Notification(int what)
 	{
-		if(what == NotificationWMCloseRequest)
+		if(what == NotificationWMCloseRequest && _brainCloudWrapper != null)
 		{
+			_roomServer?.Close();
 			// App shutdown is a true logout too — tear down RTT here as well.
 			_brainCloudWrapper.RTTService.DeregisterAllRTTCallbacks();
 			_brainCloudWrapper.RTTService.DisableRTT();
@@ -652,9 +672,24 @@ public partial class Main : Node
 		}
 
 		Dictionary<string, object> connectData = (Dictionary<string, object>)_server["connectData"];
-		Dictionary<string, object> ports = (Dictionary<string, object>)connectData["ports"];
+		Dictionary<string, object> ports = connectData.TryGetValue("ports", out var portsObj) && portsObj is Dictionary<string, object> p
+			? p
+			: new Dictionary<string, object>();
 
 		_presentWhileStarted = false;
+
+		// Hosted room servers give a path-routed wss URL (TLS terminated in front); else dial the raw port.
+		if (connectData.TryGetValue("secureUrls", out var urlsObj) && urlsObj is Dictionary<string, object> secureUrls
+			&& secureUrls.TryGetValue(RoomServerPortKey, out var secureUrl) && secureUrl is string url && url != "")
+		{
+			ConnectToRoomServer(url);
+			return;
+		}
+		if (ports.ContainsKey(RoomServerPortKey))
+		{
+			ConnectToRoomServer($"ws://{connectData["address"]}:{Convert.ToInt32(ports[RoomServerPortKey])}");
+			return;
+		}
 
 		_brainCloudWrapper.RelayService.RegisterRelayCallback(OnRelayMessageReceived);
 		_brainCloudWrapper.RelayService.RegisterSystemCallback(OnSystemMessageReceived);
@@ -708,6 +743,71 @@ public partial class Main : Node
 		};
 
 		_brainCloudWrapper.RelayService.Connect(relayConnectionType, relayConnectOptions, OnRelayConnectSuccess, OnRelayConnectFailed);
+	}
+
+	/// <summary>
+	/// Custom room server path (Server/RoomServer.cs): WebSocket + the passcode from ROOM_READY.
+	/// The relay transport choice from the lobby select screen doesn't apply here.
+	/// </summary>
+	private void ConnectToRoomServer(string url)
+	{
+		_roomServer?.Close();
+		_roomServer = new RoomServerConnection();
+		_roomServer.Connected += OnRoomServerConnected;
+		_roomServer.MessageReceived += OnRoomServerMessage;
+		_roomServer.Closed += OnRoomServerClosed;
+		_roomServer.Connect(url, 0,(string)_server["passcode"], (string)_server["lobbyId"], _userCxID);
+	}
+
+	private void OnRoomServerConnected(Dictionary<string, object> data)
+	{
+		GoToMatchScreen();
+
+		// The server's clock and round win, so late joiners see the real time left and every
+		// client indexes match results by the same round.
+		if (data.ContainsKey("round")) _roundNumber = Convert.ToInt32(data["round"]);
+		if (data.ContainsKey("elapsedMs")) _matchStartTimeMs = NowMs() - Convert.ToInt64(data["elapsedMs"]);
+	}
+
+	private void OnRoomServerMessage(Dictionary<string, object> message)
+	{
+		if (message.ContainsKey("sys"))
+		{
+			HandleSystemMessage(message);
+			return;
+		}
+		HandleGameMessage(message, message.ContainsKey("from") ? message["from"] as string : null);
+	}
+
+	// Unexpected drop. Mid-match, finish the round locally like END_MATCH would; before that,
+	// stay in the lobby and say so.
+	private void OnRoomServerClosed(string reason)
+	{
+		bool wasPlaying = _playing;
+		if (wasPlaying)
+		{
+			HandleSystemMessage(new Dictionary<string, object> { { "op", "END_MATCH" } });
+		}
+		else
+		{
+			_roomServer = null;
+			_isProvisioning = false;
+			_lobbyScreen?.SetProvisioning(true, "Could not connect to the room server: " + reason);
+		}
+	}
+
+	/// <summary>
+	/// Tear down whichever match transport is active (relay or room server).
+	/// </summary>
+	private void DisconnectMatchTransport()
+	{
+		_brainCloudWrapper.RelayService.DeregisterRelayCallback();
+		_brainCloudWrapper.RelayService.DeregisterSystemCallback();
+		_brainCloudWrapper.RelayService.Disconnect();
+
+		var roomServer = _roomServer;
+		_roomServer = null;
+		roomServer?.Close();
 	}
 
 	/// <summary>
@@ -1339,9 +1439,7 @@ public partial class Main : Node
 
 			GoToLobbySelectScreen();
 
-			_brainCloudWrapper.RelayService.DeregisterRelayCallback();
-			_brainCloudWrapper.RelayService.DeregisterSystemCallback();
-			_brainCloudWrapper.RelayService.Disconnect();
+			DisconnectMatchTransport();
 
 			if (_lobbySelectScreen != null)
 			{
@@ -1363,7 +1461,15 @@ public partial class Main : Node
 	/// <param name="jsonResponse">Byte array containing event/message data.</param>
 	private void OnRelayMessageReceived(short netId, byte[] jsonResponse)
 	{
-		var message = DeserializeString(jsonResponse);
+		HandleGameMessage(DeserializeString(jsonResponse), _brainCloudWrapper.RelayService.GetCxIdForNetId(netId));
+	}
+
+	/// <summary>
+	/// Game messages from either transport. memberCxID is the sender (relay: from its netId;
+	/// room server: the "from" field the server stamps).
+	/// </summary>
+	private void HandleGameMessage(Dictionary<string, object> message, string memberCxID)
+	{
 		string operation = message.ContainsKey("op") ? (string)message["op"] : "";
 
 		// Canvas-sync ops carry their own data and need no sender lookup (join-in-progress).
@@ -1379,8 +1485,6 @@ public partial class Main : Node
 				HandleMatchResult((Dictionary<string, object>)message["data"]);
 				return;
 		}
-
-		string memberCxID = _brainCloudWrapper.RelayService.GetCxIdForNetId(netId);
 
 		// Live relay ping (no x/y payload) — record the sender's RTT for the HUD, then stop.
 		if (operation == "relay_ping")
@@ -1469,7 +1573,9 @@ public partial class Main : Node
 			// "o" is a compact netId, resolved to a cxId now — the map that resolves it may
 			// not survive past END_MATCH, so this must happen at receive time, never deferred.
 			// Missing/unresolvable -> unattributed (coverage falls back to a colorIndex match).
-			string ownerCxId = sd.ContainsKey("o") ? _brainCloudWrapper.RelayService.GetCxIdForNetId(Convert.ToInt16(sd["o"])) : null;
+			// The room server sends the owner's cxId directly as "oc".
+			string ownerCxId = sd.ContainsKey("oc") ? sd["oc"] as string
+				: sd.ContainsKey("o") ? _brainCloudWrapper.RelayService.GetCxIdForNetId(Convert.ToInt16(sd["o"])) : null;
 
 			CreateSplatter(new Vector2(x, y), c, a);
 			_splotches.Add(new SplotchRecord { X = x, Y = y, ColorIndex = c, Angle = a, StartTimeMs = t, CxId = ownerCxId });
@@ -1564,10 +1670,16 @@ public partial class Main : Node
 	/// <param name="jsonResponse">JSON string containing event/message data.</param>
 	private void OnSystemMessageReceived(string jsonResponse)
 	{
+		HandleSystemMessage(BrainCloud.JsonFx.Json.JsonReader.Deserialize<Dictionary<string, object>>(jsonResponse));
+	}
+
+	/// <summary>
+	/// System messages from either transport. The room server sends the relay's op names.
+	/// </summary>
+	private void HandleSystemMessage(Dictionary<string, object> json)
+	{
 		if (_cursorParty != null && _playing)
 		{
-			var json = BrainCloud.JsonFx.Json.JsonReader.Deserialize<Dictionary<string, object>>(jsonResponse);
-
 			string op = (string)json["op"];
 			string cxID = "";
 			if (json.ContainsKey("cxId"))
@@ -1612,8 +1724,8 @@ public partial class Main : Node
 					}
 
 					// Host re-syncs the splotch canvas to a join-in-progress member so they
-					// see splotches created before they connected.
-					if (IsEffectivelyHost() && !string.IsNullOrEmpty(cxID))
+					// see splotches created before they connected. The room server does this itself.
+					if (IsEffectivelyHost() && !UsingRoomServer && !string.IsNullOrEmpty(cxID))
 					{
 						short newNetId = _brainCloudWrapper.RelayService.GetNetIdForCxId(cxID);
 						if (newNetId >= 0 && newNetId < 64)
@@ -1658,9 +1770,7 @@ public partial class Main : Node
 					// Tear down the relay (mirrors CPP app.cpp / GDScript _on_match_ended). Without
 					// this the relay stays connected and the next match stacks another set of
 					// Register*Callback handlers on top of the live connection.
-					_brainCloudWrapper.RelayService.DeregisterRelayCallback();
-					_brainCloudWrapper.RelayService.DeregisterSystemCallback();
-					_brainCloudWrapper.RelayService.Disconnect();
+					DisconnectMatchTransport();
 
 					_userIsReady = false;
 					_userWasPresentSinceStart = false;
@@ -1729,9 +1839,7 @@ public partial class Main : Node
 			_brainCloudWrapper.LobbyService.LeaveLobby(_lobbyID);
 		}
 
-		_brainCloudWrapper.RelayService.DeregisterRelayCallback();
-		_brainCloudWrapper.RelayService.DeregisterSystemCallback();
-		_brainCloudWrapper.RelayService.Disconnect();
+		DisconnectMatchTransport();
 
 		LoadScene("Returning to lobby select screen . . .");
 
@@ -1838,6 +1946,12 @@ public partial class Main : Node
 			{ "data", data }
 		};
 
+		if (UsingRoomServer)
+		{
+			_roomServer.Send("move", data);
+			return;
+		}
+
 		string jsonString = BrainCloud.JsonFx.Json.JsonWriter.Serialize(json);
 
 		byte[] jsonBytes = { 0x0 };
@@ -1882,7 +1996,14 @@ public partial class Main : Node
 
 		// Shockwaves are always reliable + unordered (the action must be guaranteed), but go only
 		// to the players selected in the Settings HUD mask, on the chosen channel.
-		_brainCloudWrapper.RelayService.SendToPlayers(jsonBytes, BuildSendMask(), true, false, _sendChannel);
+		if (UsingRoomServer)
+		{
+			_roomServer.Send("shockwave", data, BuildSendTargets());
+		}
+		else
+		{
+			_brainCloudWrapper.RelayService.SendToPlayers(jsonBytes, BuildSendMask(), true, false, _sendChannel);
+		}
 
 		// Create the splatter locally and record it in the persisted canvas (for JIP replay) —
 		// always a self-paint, so CxId is always our own (coverage attribution needs the real
@@ -1910,6 +2031,25 @@ public partial class Main : Node
 	}
 
 	/// <summary>
+	/// Room server version of BuildSendMask: the allowed cxIds, or null (everyone, including
+	/// members who join later) when nobody is unchecked.
+	/// </summary>
+	private List<string> BuildSendTargets()
+	{
+		if (_lobby == null) return null;
+		var targets = new List<string>();
+		bool anyExcluded = false;
+		foreach (var member in (Dictionary<string, object>[])_lobby["members"])
+		{
+			string cxId = (string)member["cxId"];
+			if (cxId == _userCxID) continue;
+			if (_allowSendTo.TryGetValue(cxId, out bool allow) && !allow) anyExcluded = true;
+			else targets.Add(cxId);
+		}
+		return anyExcluded ? targets : null;
+	}
+
+	/// <summary>
 	/// Seed the send mask for any member missing an entry: everyone is a target by default
 	/// except ourselves (we never receive our own relay messages). Preserves existing toggles.
 	/// </summary>
@@ -1929,6 +2069,18 @@ public partial class Main : Node
 	/// </summary>
 	private void BroadcastRelayPing()
 	{
+		if (UsingRoomServer)
+		{
+			// RTT to the room server, measured by the ping/pong below; -1 until the first pong.
+			if (!_roomServer.IsConnected) return;
+			_roomServer.SendPing();
+			int rsPing = _roomServer.LastPingMs;
+			if (rsPing < 0) return;
+			SetActivePing(_userCxID, rsPing);
+			_roomServer.Send("relay_ping", new Dictionary<string, object> { { "ping", rsPing } });
+			return;
+		}
+
 		if (_brainCloudWrapper?.RelayService == null || !_brainCloudWrapper.RelayService.IsConnected()) return;
 
 		// LastPing is in 100ns ticks; ×0.0001 → ms (see the .NET SDK ping-units note).
@@ -2034,7 +2186,8 @@ public partial class Main : Node
 		_coverage = fresh;
 		_matchScreen?.UpdateScoreboard(_coverage, _userCxID);
 
-		bool isHost = IsEffectivelyHost();
+		// The room server ends the round and sends match_result itself, so nobody acts as host here.
+		bool isHost = IsEffectivelyHost() && !UsingRoomServer;
 		long elapsedMs = nowMs - _matchStartTimeMs;
 		_matchScreen?.UpdateTimer(Math.Max(0, MatchDurationMs - elapsedMs));
 
@@ -2385,6 +2538,15 @@ public partial class Main : Node
 	/// </summary>
 	private void OnEndMatchRequested()
 	{
+		if (UsingRoomServer)
+		{
+			// The server only honours this from the lobby owner, then runs the normal end sequence.
+			_roomServer.Send("end_match", null);
+			_userIsReady = false;
+			_userWasPresentSinceStart = false;
+			return;
+		}
+
 		Dictionary<string, object> extraJSON = new Dictionary<string, object>()
 		{
 			{ "cxId", _brainCloudWrapper.Client.RTTConnectionID },
