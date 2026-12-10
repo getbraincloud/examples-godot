@@ -76,6 +76,14 @@ const DEFAULT_COLOR_HEX := [
 func _ready() -> void:
 	color_palette = default_palette()
 
+# Latest DIRECT_STATUS from the relay system callback
+var direct_status: Dictionary = {}
+
+# Direct connect follows the DIRECT protocol choice; BC_DIRECT=0 forces it off
+func apply_direct_connect(protocol: String) -> void:
+	if bc != null:
+		bc.relay_service.enable_direct_connect(protocol.to_upper() == "DIRECT" and OS.get_environment("BC_DIRECT") != "0")
+
 static func default_palette() -> Array[Color]:
 	var out: Array[Color] = []
 	for h in DEFAULT_COLOR_HEX:

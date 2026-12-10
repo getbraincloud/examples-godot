@@ -59,12 +59,14 @@ popup/item_1/id = 1
 layout_mode = 2
 theme_override_font_sizes/font_size = 30
 selected = 0
-item_count = 3
+item_count = 4
 popup/item_0/text = "WEBSOCKET"
 popup/item_1/text = "TCP"
 popup/item_1/id = 1
 popup/item_2/text = "UDP"
 popup/item_2/id = 2
+popup/item_3/text = "WSS"
+popup/item_3/id = 3
 
 [node name="PingDataCheck" type="CheckBox" parent="CenterContainer/HBoxContainer/LeftCard/VBoxContainer"]
 layout_mode = 2

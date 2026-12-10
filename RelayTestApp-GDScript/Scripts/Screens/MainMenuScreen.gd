@@ -5,7 +5,8 @@ signal matchmake_requested(lobby_type: String, protocol: String, use_ping: bool)
 signal global_chat_send_requested(text: String)
 
 const _SETTINGS_PATH := "user://settings.cfg"
-const _PROTOCOLS     := ["WS", "WSS", "UDP", "TCP"]
+# DIRECT: peer to peer when the lobby type allows it; the room falls back to the relay (UDP) otherwise
+var _PROTOCOLS: Array = ["WS", "WSS", "UDP", "TCP"] if OS.has_feature("web") else ["WS", "WSS", "UDP", "TCP", "DIRECT"]
 
 @onready var _lobby_type_option: OptionButton = %LobbyTypeOption
 @onready var _protocol_option:   OptionButton = %ProtocolOption
@@ -23,6 +24,8 @@ func _ready() -> void:
 	_populate_protocols()
 	_load_saved_prefs()
 	_find_button.pressed.connect(_on_find_pressed)
+	# On selection, so the network test is done before matchmaking
+	_protocol_option.item_selected.connect(func(i: int) -> void: AppState.apply_direct_connect(_protocol_option.get_item_text(i)))
 
 	_leaderboard_tab_btn.pressed.connect(func(): _set_right_tab("leaderboard"))
 	_chat_tab_btn.pressed.connect(func(): _set_right_tab("chat"))
@@ -75,6 +78,7 @@ func _load_saved_prefs() -> void:
 		saved_protocol = url_protocol
 	var proto_idx := _PROTOCOLS.find(saved_protocol)
 	_protocol_option.select(max(proto_idx, 0))
+	AppState.apply_direct_connect(_protocol_option.get_item_text(_protocol_option.selected))
 
 	_ping_check.button_pressed = AppState.use_ping_data
 
