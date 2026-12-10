@@ -79,6 +79,7 @@ public partial class Main : Node
 
 	// Relay transport protocol selected on the lobby select screen (WEBSOCKET / TCP / UDP)
 	private RelayConnectionType _relayConnectionType = RelayConnectionType.WEBSOCKET;
+	private bool _relaySecure; // WSS: WEBSOCKET via connectData.secureUrl
 
 	// Lobby types hosted on our custom room server (Server/RoomServer.cs) expose this port in
 	// ROOM_READY instead of the relay's ws/tcp/udp ports. The server then owns the match clock,
@@ -672,7 +673,12 @@ public partial class Main : Node
 		}
 
 		Dictionary<string, object> connectData = (Dictionary<string, object>)_server["connectData"];
+<<<<<<< HEAD
 		Dictionary<string, object> ports = connectData.TryGetValue("ports", out var portsObj) && portsObj is Dictionary<string, object> p
+=======
+		// A WSS-only server may omit address/ports
+		Dictionary<string, object> ports = connectData.TryGetValue("ports", out var rawPorts) && rawPorts is Dictionary<string, object> p
+>>>>>>> develop
 			? p
 			: new Dictionary<string, object>();
 
@@ -718,13 +724,25 @@ public partial class Main : Node
 				RelayConnectionType.UDP => "udp",
 				_                       => "ws"
 			};
-			port = Convert.ToInt32(ports[portKey]);
+			port = ports.TryGetValue(portKey, out var rawPort) && rawPort != null ? Convert.ToInt32(rawPort) : -1;
 		}
 
 		GD.Print($"Connecting to relay server via {relayConnectionType} on port {port}");
 
 		bool ssl = false;
-		string host = (string)connectData["address"];
+		string host = connectData.TryGetValue("address", out var address) ? address as string : null;
+		bool singlePortHost = (ports.ContainsKey("gamelift") && ports["gamelift"] != null) || (ports.ContainsKey("i3d") && ports["i3d"] != null);
+		if (_relaySecure && !singlePortHost)
+		{
+			if (connectData.TryGetValue("secureUrl", out var url) && url is string secureUrl)
+			{
+				// wss uses the server-provided URL as-is; no port
+				host = secureUrl;
+				port = 0;
+				ssl = true;
+			}
+			else GD.Print("No secureUrl from server, falling back to ws");
+		}
 		string serverPasscode = (string)_server["passcode"];
 		string lobbyID = (string)_server["lobbyId"];
 
@@ -1135,6 +1153,7 @@ public partial class Main : Node
 		LoadScene("Enabling RTT . . .");
 
 		// Remember the relay transport protocol to use once a room server is assigned.
+		_relaySecure = protocol?.ToUpperInvariant() == "WSS";
 		_relayConnectionType = protocol?.ToUpperInvariant() switch
 		{
 			"TCP" => RelayConnectionType.TCP,

@@ -465,6 +465,10 @@ func on_relay_system(op: String, msg: Dictionary) -> void:
 			# The room server replays the canvas itself.
 			if op == "CONNECT" and nid >= 0 and AppState.user_cx_id == AppState.lobby_owner_cx_id and AppState.room_server == null:
 				_send_splotch_sync(nid)
+				# Direct peers count as connected only once heard from, so the opening broadcast can miss them
+				if AppState.game_start_time_ms > 0:
+					AppState.bc.relay_service.send(JSON.stringify({"op": "game_start", "data": {"startTime": AppState.game_start_time_ms}}).to_utf8_buffer(),
+						nid, true, false, BrainCloudRelay.CHANNEL_HIGH_PRIORITY_1)
 		"DISCONNECT":
 			var cx: String = msg.get("cxId", "")
 			_remove_cursor_for_cx(cx)

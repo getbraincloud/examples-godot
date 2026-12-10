@@ -30,6 +30,10 @@ signal _rtt_ready(result: Dictionary)
 
 var _rank_fetch_in_flight: bool = false
 
+# Relay system messages are wanted only while connected; DIRECT_STATUS comes all session
+var _in_match: bool = false
+var _direct_hud: Label = null
+
 # Non-host: throttle state for polling the GlobalEntity PostMatchResults.js writes (indexed
 # by "<lobbyId>:<round>") instead of waiting on a host relay broadcast — see
 # _tick_match_results_poll(). Reset whenever a new round's match result shows up.
@@ -60,6 +64,7 @@ func _ready() -> void:
 	_version_label.text = "v%s\nBC %s" % [AppState.bc.get_app_version(), bc_ver]
 	_loading_overlay.hide()
 	_cancel_btn.pressed.connect(_on_cancel_search_pressed)
+	_init_direct_hud()
 	_show_screen(_LOGIN_SCENE)
 
 # ── Tick ──────────────────────────────────────────────────────────────────────
@@ -229,6 +234,7 @@ func _on_matchmake_requested(lobby_type: String, protocol: String, use_ping: boo
 	AppState.selected_protocol   = protocol
 	AppState.use_ping_data       = use_ping
 	_search_cancelled            = false
+	AppState.apply_direct_connect(protocol)
 
 	_show_loading("Enabling real-time connection...")
 	var rtt_result := await _ensure_rtt_enabled()
@@ -421,6 +427,12 @@ func _on_rtt_lobby_event(msg: Dictionary) -> void:
 				_current_screen.on_lobby_event(op, data)
 			if op == "ROOM_READY":
 				await _connect_relay(data)
+		"DIRECT_CONNECT":
+			if _current_screen and _current_screen.has_method("set_status_override"):
+				_current_screen.set_status_override("Connecting directly to %d player(s)..." % data.get("peers", []).size())
+		"DIRECT_CONNECT_FAILED":
+			if _current_screen and _current_screen.has_method("set_status_override"):
+				_current_screen.set_status_override("Direct connect failed (%s); using the relay server..." % data.get("reason", "?"))
 		"SIGNAL":
 			_on_lobby_signal_received(data)
 		"DISBANDED":
@@ -486,6 +498,12 @@ func _connect_relay(room_data: Dictionary) -> void:
 	# i3D and GameLift servers expose a single port under their own key; force WS for those.
 	# Port values come in as floats from JSON — cast explicitly to int.
 	var proto   := AppState.selected_protocol.to_lower()
+	if connect_data.get("type", "") == "direct":
+		await _connect_relay_with({"protocol": "direct", "lobbyId": AppState.lobby_id})
+		return
+	if proto == "direct":
+		# The lobby used a relay server after all
+		proto = "udp"
 	var use_ssl := proto in ["wss"]
 	var port    : int
 	if ports.has("gamelift"):
@@ -496,36 +514,24 @@ func _connect_relay(room_data: Dictionary) -> void:
 		port  = int(ports["i3d"])
 		proto = "ws"
 		use_ssl = false
-	elif ports.has(proto):
+	elif (proto == "wss" or OS.has_feature("web")) and connect_data.has("secureUrl"):
+		# wss uses the server-provided URL as-is; no port. A Web export served over https
+		# can only open wss, so it always takes this path when the server offers one.
+		host    = connect_data["secureUrl"]
+		port    = 0
+		proto   = "wss"
+		use_ssl = true
+	elif proto != "wss" and ports.has(proto):
 		port = int(ports[proto])
 	elif ports.has("ws"):
-		# No dedicated port under the requested proto (e.g. "wss" was picked but the server
-		# only handed back "ws") — fall back to the plain port AND drop SSL with it. Relay
-		# servers don't terminate TLS on the bare "ws" port, so keeping use_ssl/proto at
-		# "wss" here attempts a TLS handshake against a plain socket and always fails
-		# (mbedtls handshake error, connection closed before completion).
+		if proto == "wss":
+			print("[Relay] no secureUrl from server, falling back to ws")
 		port    = int(ports["ws"])
 		proto   = "ws"
 		use_ssl = false
 	else:
 		port = int(ports.values()[0]) if not ports.is_empty() else 9301
 		use_ssl = false
-
-	# Godot's Web export just runs the browser's native WebSocket — no raw TCP/UDP sockets
-	# exist in a browser (no StreamPeerTCP/PacketPeerUDP), and it can't open a plain ws://
-	# connection from this page either since it's served over https (mixed-content policy,
-	# no client-side way around it). So on web we ignore whatever protocol was picked on the
-	# lobby screen and force the secure websocket port whenever the server offers one.
-	if OS.has_feature("web") and ports.has("wss"):
-		proto   = "wss"
-		use_ssl = true
-		port    = int(ports["wss"])
-
-	# WSS must dial the secure hostname, not the raw IP in "address" — the TLS endpoint is
-	# SNI-routed (matches JS's connectRelay: host = secureAddress || address), so a raw-IP
-	# connection can't be matched to a cert/backend and just hangs instead of erroring.
-	if proto == "wss":
-		host = connect_data.get("secureAddress", host)
 
 	print("[Relay] room_data keys: ", room_data.keys())
 	print("[Relay] connectData: ", connect_data)
@@ -541,7 +547,9 @@ func _connect_relay(room_data: Dictionary) -> void:
 		"lobbyId" : AppState.lobby_id,
 		"passcode": room_data.get("passcode", "")
 	}
+	await _connect_relay_with(opts)
 
+func _connect_relay_with(opts: Dictionary) -> void:
 	AppState.bc.relay_service.relay_connect(
 		opts,
 		func(r): _async_done.emit(r),
@@ -551,6 +559,8 @@ func _connect_relay(room_data: Dictionary) -> void:
 	print("[Relay] connect result: ", relay_result)
 
 	if BrainCloudWrapper.is_success(relay_result):
+		_in_match = true
+		print("[Relay] connected via %s" % AppState.bc.relay_service.get_connection_type())
 		AppState.my_net_id = AppState.bc.relay_service.get_net_id()
 		AppState.bc.relay_service.register_system_callback(_on_relay_system)
 		AppState.bc.relay_service.register_relay_callback(_on_relay_data)
@@ -668,6 +678,12 @@ func _close_room_server() -> void:
 
 func _on_relay_system(msg: Dictionary) -> void:
 	var op: String = msg.get("op", "")
+	if op == "DIRECT_STATUS":
+		AppState.direct_status = msg
+		_refresh_direct_hud()
+		return
+	if not _in_match:
+		return
 	match op:
 		"END_MATCH":
 			_on_match_ended_with_results()
@@ -766,12 +782,49 @@ func _recover_if_lobby_gone(result: Dictionary) -> bool:
 	return true
 
 func _teardown_relay() -> void:
+<<<<<<< HEAD
 	if AppState.room_server != null:
 		_close_room_server()
 		return
+=======
+	# The system callback stays registered for DIRECT_STATUS
+	_in_match = false
+>>>>>>> develop
 	AppState.bc.relay_service.deregister_relay_callback()
-	AppState.bc.relay_service.deregister_system_callback()
 	AppState.bc.relay_service.relay_disconnect()
+
+# ── Direct connect status HUD ─────────────────────────────────────────────────
+
+func _init_direct_hud() -> void:
+	AppState.bc.relay_service.enable_direct_status(true)
+	AppState.bc.relay_service.register_system_callback(_on_relay_system)
+	_direct_hud = Label.new()
+	_direct_hud.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_direct_hud.add_theme_font_size_override("font_size", 12)
+	_direct_hud.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT)
+	_direct_hud.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	_direct_hud.position += Vector2(8, -8)
+	add_child(_direct_hud)
+	_refresh_direct_hud()
+
+func _refresh_direct_hud() -> void:
+	if _direct_hud == null:
+		return
+	var s := AppState.direct_status
+	if not s.get("enabled", false) and s.get("stage", "None") == "None":
+		_direct_hud.text = ""
+		return
+	var lines: Array = []
+	if s.get("stage") == "Connected":
+		lines.append("Relay: Direct (P2P)")
+	else:
+		var left: int = s.get("msLeft", -1)
+		lines.append("Direct: %s%s" % [s.get("stage", "None"), (" %.1fs" % (left / 1000.0)) if left >= 0 else ""])
+	lines.append("Network test: %s, %s, UDP %s" % [s.get("networkTest", "None"), s.get("natMapping", "?"), "ok" if s.get("udp", false) else "no"])
+	for p in s.get("peers", []):
+		var rtt: int = p.get("rttMs", -1)
+		lines.append("  #%d %s: %s%s" % [p.get("netId", -1), str(p.get("profileId", "")).left(8), p.get("state", ""), (" %d ms" % rtt) if rtt >= 0 else ""])
+	_direct_hud.text = "\n".join(lines)
 
 # ── Match result / leaderboard posting (BCLOUD-14472/14489/14490) ─────────────
 
