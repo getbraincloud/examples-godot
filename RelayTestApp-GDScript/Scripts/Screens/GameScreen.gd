@@ -77,7 +77,10 @@ func _ready() -> void:
 		_net_id_to_cx[AppState.my_net_id]  = AppState.user_cx_id
 
 	# Fresh round bookkeeping (this screen is recreated once per round by Main).
-	AppState.round_number += 1
+	if AppState.room_server != null:
+		AppState.round_number = AppState.room_round
+	else:
+		AppState.round_number += 1
 	_round_number = AppState.round_number
 	AppState.match_result_round = -1
 	AppState.match_result_entries = []
@@ -157,7 +160,9 @@ func _send_position() -> void:
 # ── Ping broadcast ────────────────────────────────────────────────────────────
 
 func _broadcast_ping() -> void:
-	var ms: int = AppState.bc.relay_service.get_ping()
+	if AppState.room_server != null:
+		AppState.room_server.send_ping()
+	var ms: int = _current_ping()
 	if ms < 0:
 		return
 	_send_relay_all({"op": "relay_ping", "data": {"ping": ms}},
@@ -189,15 +194,35 @@ func _do_shockwave(pos: Vector2, color_index: int, broadcast: bool, angle: float
 	if broadcast:
 		var norm_x := pos.x / _GAME_W
 		var norm_y := pos.y / _GAME_H
-		var msg    := JSON.stringify({"op": "shockwave", "data": {"x": norm_x, "y": norm_y, "angle": angle}}).to_utf8_buffer()
+		var data   := {"x": norm_x, "y": norm_y, "angle": angle}
+		if AppState.room_server != null:
+			AppState.room_server.send("shockwave", data, _room_targets())
+			return
+		var msg    := JSON.stringify({"op": "shockwave", "data": data}).to_utf8_buffer()
 		_send_to_targets(msg, true, false, BrainCloudRelay.CHANNEL_HIGH_PRIORITY_1)
 
 # ── Relay send helpers ────────────────────────────────────────────────────────
 
 # Send to all players unconditionally.
 func _send_relay_all(msg: Dictionary, reliable: bool, ordered: bool, channel: int) -> void:
+	if AppState.room_server != null:
+		AppState.room_server.send(msg["op"], msg["data"])
+		return
 	AppState.bc.relay_service.send(JSON.stringify(msg).to_utf8_buffer(),
 								   BrainCloudRelay.TO_ALL_PLAYERS, reliable, ordered, channel)
+
+# Room server version of the send mask: null = everyone, else the checked cxIds.
+func _room_targets() -> Variant:
+	var to: Array = []
+	for cx in _send_to:
+		if _send_to[cx]:
+			to.append(cx)
+	return null if to.size() == _send_to.size() else to
+
+func _current_ping() -> int:
+	if AppState.room_server != null:
+		return AppState.room_server.last_ping_ms
+	return AppState.bc.relay_service.get_ping()
 
 # Send respecting the player mask checkboxes — a single bitmask send_to_players() call, not a
 # per-target send() loop (matches cpp/csharp/js's SendToPlayers(BuildSendMask(), ...)).
@@ -248,7 +273,8 @@ func _tick_match(elapsed: float) -> void:
 	var fresh: Array = Coverage.compute(_splotch_records, _coverage_members())
 	_update_scoreboard(fresh)
 
-	var is_host := AppState.user_cx_id == AppState.lobby_owner_cx_id
+	# On the room server the server sends match_result and END_MATCH, not the host.
+	var is_host := AppState.user_cx_id == AppState.lobby_owner_cx_id and AppState.room_server == null
 
 	if _match_phase == _MatchPhase.RUNNING and elapsed >= _MATCH_DURATION and is_host:
 		if AppState.match_result_round != _round_number:
@@ -436,7 +462,8 @@ func on_relay_system(op: String, msg: Dictionary) -> void:
 					AppState.lobby_members.append({"cxId": cx, "extra": {}})
 			# A new player joined mid-match: as host, replay the persisted splotch canvas to
 			# them. (Only CONNECT — NET_ID is the existing-player mappings we receive on join.)
-			if op == "CONNECT" and nid >= 0 and AppState.user_cx_id == AppState.lobby_owner_cx_id:
+			# The room server replays the canvas itself.
+			if op == "CONNECT" and nid >= 0 and AppState.user_cx_id == AppState.lobby_owner_cx_id and AppState.room_server == null:
 				_send_splotch_sync(nid)
 				# Direct peers count as connected only once heard from, so the opening broadcast can miss them
 				if AppState.game_start_time_ms > 0:
@@ -517,7 +544,9 @@ func _on_splotch_sync(data: Dictionary) -> void:
 		# survive past END_MATCH, so this must happen at receive time, never deferred.
 		# Missing/unresolvable -> unattributed (coverage falls back to a colorIndex match).
 		var owner_cx := ""
-		if entry.has("o"):
+		if entry.get("oc") is String: # room server sends the owner's cxId
+			owner_cx = entry["oc"]
+		elif entry.has("o"):
 			owner_cx = _net_id_to_cx.get(int(entry["o"]), "")
 		# Keep the serializable canvas in step with what's displayed (carry t forward for re-sync).
 		_splotch_records.append({"x": float(entry.get("x", 0.0)), "y": float(entry.get("y", 0.0)), "c": cidx, "a": ang, "t": t_ms, "cx": owner_cx})
@@ -634,7 +663,7 @@ func _build_player_panel() -> void:
 			_ping_labels[cx] = ping_lbl
 
 func _refresh_own_ping() -> void:
-	var our_ping: int = AppState.bc.relay_service.get_ping()
+	var our_ping: int = _current_ping()
 	if _ping_labels.has(AppState.user_cx_id):
 		(_ping_labels[AppState.user_cx_id] as Label).text = _fmt_ping(our_ping)
 	_my_ping_label.text = "● Ping: %s" % _fmt_ping(our_ping)

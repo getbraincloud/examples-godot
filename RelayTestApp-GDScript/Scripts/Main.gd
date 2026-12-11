@@ -42,6 +42,15 @@ var _results_poll_accum: float = 0.0
 var _results_poll_in_flight: bool = false
 const _RESULTS_POLL_INTERVAL_SEC := 1.0
 
+# ROOM_READY port of the custom room server; its absence means brainCloud Relay.
+const _ROOM_SERVER_PORT_KEY := "9000/tcp"
+
+# The room server identifies players by cxId; GameScreen keys them by relay netId, so each
+# cxId gets a stand-in netId, announced to the screen (NET_ID) before its first message.
+var _room_net_ids: Dictionary = {}
+var _room_announced: Dictionary = {}
+var _room_in_match: bool = false
+
 # ── Lifecycle ─────────────────────────────────────────────────────────────────
 
 func _ready() -> void:
@@ -61,6 +70,8 @@ func _ready() -> void:
 # ── Tick ──────────────────────────────────────────────────────────────────────
 
 func _process(delta: float) -> void:
+	if AppState.room_server != null:
+		AppState.room_server.poll()
 	_tick_match_results_poll(delta)
 
 	if _lobby_search_start <= 0 or not _in_lobby_search_step:
@@ -425,6 +436,9 @@ func _on_rtt_lobby_event(msg: Dictionary) -> void:
 		"SIGNAL":
 			_on_lobby_signal_received(data)
 		"DISBANDED":
+			# A disbandOnStart lobby disbands once the room launches; the match carries on.
+			if AppState.room_server != null:
+				return
 			_hide_loading()
 			_clear_lobby_state()
 			_show_screen(_MENU_SCENE)
@@ -475,6 +489,11 @@ func _connect_relay(room_data: Dictionary) -> void:
 
 	var host  : String     = connect_data.get("address", "")
 	var ports : Dictionary = connect_data.get("ports", {})
+
+	var room_url := _room_server_url(connect_data)
+	if not room_url.is_empty():
+		_connect_room_server(room_data, connect_data, room_url)
+		return
 
 	# i3D and GameLift servers expose a single port under their own key; force WS for those.
 	# Port values come in as floats from JSON — cast explicitly to int.
@@ -567,6 +586,95 @@ func _connect_relay_with(opts: Dictionary) -> void:
 		await get_tree().create_timer(3.0).timeout
 		_show_screen(_LOBBY_SCENE)
 
+# ── Room server connect ───────────────────────────────────────────────────────
+
+# Empty when the lobby isn't hosted on the custom room server. Prefers the hosted secure URL
+# (TLS terminated in front of the server, path-routed), else the raw address and port.
+func _room_server_url(connect_data: Dictionary) -> String:
+	var secure_urls: Dictionary = connect_data.get("secureUrls", {})
+	if secure_urls.has(_ROOM_SERVER_PORT_KEY):
+		return str(secure_urls[_ROOM_SERVER_PORT_KEY])
+	var ports: Dictionary = connect_data.get("ports", {})
+	if ports.has(_ROOM_SERVER_PORT_KEY):
+		var scheme := "wss" if OS.has_feature("web") else "ws"
+		return "%s://%s:%d" % [scheme, connect_data.get("address", ""), int(ports[_ROOM_SERVER_PORT_KEY])]
+	return ""
+
+func _connect_room_server(room_data: Dictionary, connect_data: Dictionary, url: String) -> void:
+	if _current_screen and _current_screen.has_method("set_status_override"):
+		_current_screen.set_status_override("Connecting to room server...")
+
+	print("[RoomServer] connectData: ", connect_data)
+	print("[RoomServer] url: ", url)
+
+	_close_room_server()
+	_room_net_ids.clear()
+	var rs := RoomServerConnection.new()
+	AppState.room_server = rs
+	rs.connected.connect(_on_room_server_connected)
+	rs.message_received.connect(_on_room_server_message)
+	rs.closed.connect(_on_room_server_closed)
+	rs.connect_to_server(url, room_data.get("passcode", ""), AppState.lobby_id, AppState.user_cx_id)
+
+func _on_room_server_connected(data: Dictionary) -> void:
+	# The server owns the round and the clock, so late joiners see the real time left.
+	AppState.room_round = int(data.get("round", AppState.round_number + 1))
+	var owner: String = str(data.get("ownerCxId", ""))
+	if not owner.is_empty():
+		AppState.lobby_owner_cx_id = owner
+	AppState.game_start_time_ms = int(Time.get_unix_time_from_system() * 1000.0) - int(data.get("elapsedMs", 0))
+	AppState.my_net_id = _room_net_id(AppState.user_cx_id)
+	_room_announced.clear()
+	_room_in_match = true
+	_in_match = true  # room system messages go through _on_relay_system too
+	_show_screen(_GAME_SCENE)
+
+func _on_room_server_message(msg: Dictionary) -> void:
+	if msg.get("sys", false):
+		var sys := msg.duplicate()
+		var cx = msg.get("cxId")
+		if cx is String and not cx.is_empty():
+			sys["netId"] = _room_net_id(cx)
+		_on_relay_system(sys)
+		return
+
+	var net_id := -1
+	var from = msg.get("from")
+	if from is String and not from.is_empty():
+		_announce_room_member(from)
+		net_id = _room_net_id(from)
+	_on_relay_data(net_id, JSON.stringify(msg).to_utf8_buffer())
+
+func _on_room_server_closed(reason: String) -> void:
+	if _room_in_match:
+		# Same as the relay dropping us: end the match locally.
+		_on_match_ended_with_results()
+		return
+
+	_close_room_server()
+	if _current_screen and _current_screen.has_method("set_status_override"):
+		_current_screen.set_status_override("Room server connect failed: %s. Retrying shortly." % reason)
+	await get_tree().create_timer(3.0).timeout
+	_show_screen(_LOBBY_SCENE)
+
+func _room_net_id(cx_id: String) -> int:
+	if not _room_net_ids.has(cx_id):
+		_room_net_ids[cx_id] = _room_net_ids.size()
+	return _room_net_ids[cx_id]
+
+func _announce_room_member(cx_id: String) -> void:
+	if _room_announced.has(cx_id):
+		return
+	_room_announced[cx_id] = true
+	if _current_screen and _current_screen.has_method("on_relay_system"):
+		_current_screen.on_relay_system("NET_ID", {"cxId": cx_id, "netId": _room_net_id(cx_id)})
+
+func _close_room_server() -> void:
+	_room_in_match = false
+	if AppState.room_server != null:
+		AppState.room_server.close()
+		AppState.room_server = null
+
 # ── Relay system messages ─────────────────────────────────────────────────────
 
 func _on_relay_system(msg: Dictionary) -> void:
@@ -606,6 +714,10 @@ func _on_host_end_match() -> void:
 	# Only the host sends the SDK endMatch packet (opcode CL2RS_ENDMATCH=6).
 	# The relay server broadcasts END_MATCH as a system message to all players,
 	# which triggers _on_relay_system → _on_match_ended_with_results() for everyone.
+	if AppState.room_server != null:
+		# The room server only honours this from the lobby owner.
+		AppState.room_server.send("end_match", {})
+		return
 	if AppState.user_cx_id == AppState.lobby_owner_cx_id:
 		AppState.bc.relay_service.end_match({
 			"cxId":    AppState.user_cx_id,
@@ -671,8 +783,11 @@ func _recover_if_lobby_gone(result: Dictionary) -> bool:
 	return true
 
 func _teardown_relay() -> void:
-	# The system callback stays registered for DIRECT_STATUS
 	_in_match = false
+	if AppState.room_server != null:
+		_close_room_server()
+		return
+	# The system callback stays registered for DIRECT_STATUS
 	AppState.bc.relay_service.deregister_relay_callback()
 	AppState.bc.relay_service.relay_disconnect()
 

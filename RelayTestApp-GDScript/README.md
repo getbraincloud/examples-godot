@@ -130,6 +130,10 @@ When any player fires a shockwave, the rotation angle of the resulting splotch i
 
 When a player joins a game already in progress, the host sends existing splotches in size-bounded chunks via `splotch_sync`. The first chunk carries `"first": true` so the receiver clears its canvas before appending.
 
+### Custom room server
+
+Lobby types hosted on the CursorParty room server (built from `../RelayTestApp/Server`, see that project's README) play over a WebSocket to the server instead of Relay. When `ROOM_READY` lists a `9000/tcp` port, the client connects to `wss://<secureAddress or address>:<port>` and sends the lobby passcode. The server owns the match clock, the splotch canvas for late joiners and the match result, so in that mode the host only posts the leaderboard results. The same messages work from a Web export.
+
 ### `@onready` and `add_child` ordering
 
 When instantiating component scenes (`Shockwave`, `Splotch`, `PlayerCursor`), always call `add_child()` **before** `setup()`. The `@onready` variable bindings are resolved when the node enters the scene tree, so calling `setup()` first results in nil dereferences.
